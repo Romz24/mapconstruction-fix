@@ -33,6 +33,7 @@
  *  8. <INSERT> refuses an object ID that no loaded IDE defines (it used to break every redraw).
  *  9. The placed objects are backed up to backups\objects_<session start>.pwn next to the editor.
  * 10. UNDO after "Next"/"Prev" changed the model of an object no longer makes the object vanish.
+ * 11. Pasting "2508, −1530" (Unicode minus, en/em dash) into a text field gives "2508, -1530", not "?1530".
  *
  * If the bytes at any patch site differ from the expected ones (another editor build), nothing is patched.
  */
@@ -1055,6 +1056,100 @@ static void patch_charset(void)
         write_mem(e, &one, 4);
 }
 
+/* The editor's text fields are ANSI: a paste of Unicode text goes through the code page, and a minus sign
+   that is not "-" (U+2212 from web pages and documents, en/em dashes...) turned into "?" or a dash that
+   StrToFloat refuses - "2508, −1530" became "2508, ?1530" and "is not a valid floating point value".
+   Every edit field gets a WM_PASTE handler that turns those into "-" (and odd spaces into " ") before
+   the text is converted; a paste without them goes to the field unchanged. */
+static const char PASTE_PROP[] = "MapConstructionFixPaste";
+
+static WCHAR paste_char(WCHAR c)
+{
+    switch (c) {
+    case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014: case 0x2015:
+    case 0x2212: case 0xFE58: case 0xFE63: case 0xFF0D:
+        return L'-';
+    case 0x00A0: case 0x2007: case 0x2009: case 0x200A: case 0x202F:
+        return L' ';
+    }
+    return c;
+}
+
+/* TRUE when the paste was done here */
+static BOOL paste_fixed(HWND hwnd)
+{
+    LONG style = GetWindowLongA(hwnd, GWL_STYLE);
+    BOOL done = FALSE, changed = FALSE;
+    HANDLE h;
+    const WCHAR *src;
+    WCHAR *w;
+    char *a;
+    int n, i, len;
+
+    if (style & ES_READONLY) return FALSE;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(hwnd)) return FALSE;
+    h = GetClipboardData(CF_UNICODETEXT);
+    src = h ? (const WCHAR *)GlobalLock(h) : NULL;
+    if (src) {
+        n = lstrlenW(src);
+        if (!(style & ES_MULTILINE))                      /* a one-line field takes the first line, like Edit */
+            for (i = 0; i < n; i++) if (src[i] == L'\r' || src[i] == L'\n') { n = i; break; }
+        w = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+        if (w) {
+            for (i = 0; i < n; i++) { w[i] = paste_char(src[i]); if (w[i] != src[i]) changed = TRUE; }
+            w[n] = 0;
+            if (changed) {
+                len = WideCharToMultiByte(CP_ACP, 0, w, n + 1, NULL, 0, NULL, NULL);
+                a = len > 0 ? (char *)malloc(len) : NULL;
+                if (a && WideCharToMultiByte(CP_ACP, 0, w, n + 1, a, len, NULL, NULL) > 0) {
+                    GlobalUnlock(h); src = NULL;
+                    CloseClipboard();
+                    SendMessageA(hwnd, EM_REPLACESEL, TRUE, (LPARAM)a);
+                    done = TRUE;
+                }
+                free(a);
+            }
+            free(w);
+        }
+        if (src) GlobalUnlock(h);
+    }
+    if (!done) CloseClipboard();
+    return done;
+}
+
+static LRESULT CALLBACK paste_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    WNDPROC old = (WNDPROC)GetPropA(hwnd, PASTE_PROP);
+    if (!old) return DefWindowProcA(hwnd, msg, wp, lp);
+    if (msg == WM_PASTE && paste_fixed(hwnd)) return 0;
+    if (msg == WM_NCDESTROY) {
+        if ((WNDPROC)GetWindowLongA(hwnd, GWL_WNDPROC) == paste_wndproc)
+            SetWindowLongA(hwnd, GWL_WNDPROC, (LONG)old);
+        RemovePropA(hwnd, PASTE_PROP);
+    }
+    return CallWindowProcA(old, hwnd, msg, wp, lp);
+}
+
+/* After WM_CREATE of an edit field (TEdit, TMemo, the edit of a combo box...) - by then VCL has put its own
+   window procedure in, so ours goes in front of it */
+static LRESULT CALLBACK paste_hook(int code, WPARAM wp, LPARAM lp)
+{
+    const CWPRETSTRUCT *m = (const CWPRETSTRUCT *)lp;
+    char cls[16];
+    if (code == HC_ACTION && m->message == WM_CREATE && m->lResult != -1 && !GetPropA(m->hwnd, PASTE_PROP) &&
+        RealGetWindowClassA(m->hwnd, cls, sizeof cls) && !lstrcmpiA(cls, "Edit")) {
+        LONG old = GetWindowLongA(m->hwnd, GWL_WNDPROC);
+        if (old && SetPropA(m->hwnd, PASTE_PROP, (HANDLE)old))
+            SetWindowLongA(m->hwnd, GWL_WNDPROC, (LONG)paste_wndproc);
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+static void patch_paste(void)
+{
+    SetWindowsHookExA(WH_CALLWNDPROCRET, paste_hook, NULL, GetCurrentThreadId());
+}
+
 static void apply_patches(void)
 {
     static const BYTE probe_new[2] = {0x75, 0x1A};        /* jne past the error + exit    */
@@ -1147,6 +1242,7 @@ static void apply_patches(void)
 
     if (about_matches()) patch_about();
     patch_charset();
+    patch_paste();
     start_backup();
 }
 
