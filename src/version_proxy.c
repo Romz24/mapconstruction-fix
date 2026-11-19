@@ -34,6 +34,7 @@
  *  9. The placed objects are backed up to backups\objects_<session start>.pwn next to the editor.
  * 10. UNDO after "Next"/"Prev" changed the model of an object no longer makes the object vanish.
  * 11. Pasting "2508, −1530" (Unicode minus, en/em dash) into a text field gives "2508, -1530", not "?1530".
+ * 12. No "contains unusual number of textures" box for a TXD with 201..255 textures.
  *
  * If the bytes at any patch site differ from the expected ones (another editor build), nothing is patched.
  */
@@ -1040,6 +1041,20 @@ static void patch_about(void)
     hook_imports((void *)real_SizeofResource, (void *)my_SizeofResource);
 }
 
+/* ---------- TXD texture count warning ----------
+ * The TXD loader (0x4F5480) reads the texture count of a dictionary as one byte (the file has a word) and
+ * shows "%s contains unusual number of textures: %d - please investigate." when it is over 200, then loads
+ * every texture anyway. LOD dictionaries of custom maps (lod_alledovo.txd: 219) brought that box up on every
+ * start. The limit becomes 255: the box never shows for a count the loader can hold. */
+#define TXD_COUNT_CMP 0x4F54F8   /* cmp byte [ebp-0Dh],0C8h; jbe +49h                                     */
+
+static void patch_txd_count(void)
+{
+    static const BYTE orig[6] = {0x80, 0x7D, 0xF3, 0xC8, 0x76, 0x49};
+    BYTE limit = 0xFF;
+    if (!memcmp(VA(TXD_COUNT_CMP), orig, sizeof orig)) write_mem(VA(TXD_COUNT_CMP + 3), &limit, 1);
+}
+
 /* ---------- Cyrillic (and any non-Western) text in the editor's controls ----------
  * The main form's DFM sets Font.Charset = ANSI_CHARSET (Western) and nearly every control inherits it,
  * so names typed in Russian (stored in the system code page, 1251) show as "Ïðèâåò". Graphics.Charsets, the
@@ -1243,6 +1258,7 @@ static void apply_patches(void)
     if (about_matches()) patch_about();
     patch_charset();
     patch_paste();
+    patch_txd_count();
     start_backup();
 }
 
