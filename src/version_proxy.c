@@ -35,6 +35,7 @@
  * 10. UNDO after "Next"/"Prev" changed the model of an object no longer makes the object vanish.
  * 11. Pasting "2508, −1530" (Unicode minus, en/em dash) into a text field gives "2508, -1530", not "?1530".
  * 12. No "contains unusual number of textures" box for a TXD with 201..255 textures.
+ * 13. A DFF/TXD name two archives have comes from the one SA-MP lists first (gta3.img before gta_int.img).
  *
  * If the bytes at any patch site differ from the expected ones (another editor build), nothing is patched.
  */
@@ -1055,6 +1056,47 @@ static void patch_txd_count(void)
     if (!memcmp(VA(TXD_COUNT_CMP), orig, sizeof orig)) write_mem(VA(TXD_COUNT_CMP + 3), &limit, 1);
 }
 
+/* ---------- which archive a DFF/TXD name comes from ----------
+ * The map (0x4FB058) keeps one name list per archive: 0 gta3.img, 1 gta_int.img, 2 SAMP.img, 3 SAMPCOL.img,
+ * 4 custom.img, 5 cutscene.img. When a model is first needed, 0x4DE1B0 looks its DFF and TXD up in slots
+ * 4, 3, 2, 1, 0 and keeps the first archive that has the name. The game keeps the first one too
+ * (CStreaming::LoadCdDirectory), but in the order the archives are listed: SA-MP's default.dat (samp.saa) has
+ * custom.img, SAMP.img, gta3.img, gta_int.img, and its gta.dat then SAMPCOL.img. gta_int.img has its own
+ * lawest1.txd with only garagedoor4_law, gta3.img the whole one, so the buildings of lawest1 (6037
+ * filler02_laW at 1003, -1737) had no textures in the editor. The loop now goes 4, 2, 0, 1, 3. */
+#define ARCH_LOOP_NEXT  0x4DE57D   /* dec [ebp-18h]; cmp [ebp-18h],-1; jne 4DE3D9 - 13 bytes               */
+#define ARCH_LOOP_BODY  0x4DE3D9   /* mov eax,[ebp-18h]: the slot to look in                               */
+#define ARCH_LOOP_DONE  0x4DE58A
+#define ARCH_LOOP_INIT  0x4DE3D2   /* mov dword [ebp-18h],4: the first slot                                */
+
+static const DWORD g_arch_next[6] = {1, 3, 0, (DWORD)-1, 2, (DWORD)-1};   /* slot -> the slot after it */
+
+static void patch_archive_order(void)
+{
+    static const BYTE next_orig[13] = {0xFF,0x4D,0xE8, 0x83,0x7D,0xE8,0xFF, 0x0F,0x85,0x4F,0xFE,0xFF,0xFF};
+    static const BYTE init_orig[7]  = {0xC7,0x45,0xE8, 0x04,0x00,0x00,0x00};
+    BYTE *mem;
+    emitter e;
+    BYTE jmp[13];
+    if (memcmp(VA(ARCH_LOOP_NEXT), next_orig, sizeof next_orig) ||
+        memcmp(VA(ARCH_LOOP_INIT), init_orig, sizeof init_orig)) return;
+    mem = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!mem) return;
+    e.p = e.base = mem;
+    e_bytes(&e, "\x8B\x45\xE8", 3);                       /* mov eax,[ebp-18h]            */
+    e_bytes(&e, "\x8B\x04\x85", 3); e_u32(&e, (DWORD)g_arch_next);   /* mov eax,[next+eax*4] */
+    e_bytes(&e, "\x89\x45\xE8", 3);                       /* mov [ebp-18h],eax            */
+    e_bytes(&e, "\x83\xF8\xFF", 3);                       /* cmp eax,-1                   */
+    *e.p++ = 0x0F; e_rel(&e, 0x85, ARCH_LOOP_BODY);       /* jne body                     */
+    e_rel(&e, 0xE9, ARCH_LOOP_DONE);                      /* jmp done                     */
+    FlushInstructionCache(GetCurrentProcess(), mem, e.p - mem);
+
+    jmp[0] = 0xE9;
+    *(DWORD *)(jmp + 1) = (DWORD)mem - (ARCH_LOOP_NEXT + 5);
+    memset(jmp + 5, 0x90, sizeof jmp - 5);
+    write_mem(VA(ARCH_LOOP_NEXT), jmp, sizeof jmp);
+}
+
 /* ---------- Cyrillic (and any non-Western) text in the editor's controls ----------
  * The main form's DFM sets Font.Charset = ANSI_CHARSET (Western) and nearly every control inherits it,
  * so names typed in Russian (stored in the system code page, 1251) show as "Ïðèâåò". Graphics.Charsets, the
@@ -1259,6 +1301,7 @@ static void apply_patches(void)
     patch_charset();
     patch_paste();
     patch_txd_count();
+    patch_archive_order();
     start_backup();
 }
 
