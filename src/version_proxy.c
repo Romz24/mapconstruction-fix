@@ -36,8 +36,10 @@
  * 11. Pasting "2508, −1530" (Unicode minus, en/em dash) into a text field gives "2508, -1530", not "?1530".
  * 12. No "contains unusual number of textures" box for a TXD with 201..255 textures.
  * 13. A DFF/TXD name two archives have comes from the one SA-MP lists first (gta3.img before gta_int.img).
+ * 14. GTAINTERFACE.dll reads files that lie past 2 GB of an IMG (up to 4 GB), instead of the archive's head.
  *
  * If the bytes at any patch site differ from the expected ones (another editor build), nothing is patched.
+ * Fix 14 checks the bytes of GTAINTERFACE.dll on its own and works with any editor build.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -1207,6 +1209,38 @@ static void patch_paste(void)
     SetWindowsHookExA(WH_CALLWNDPROCRET, paste_hook, NULL, GetCurrentThreadId());
 }
 
+/* ---------- IMG archives over 2 GB ----------
+ * GTAINTERFACE.dll (md5 f7f680778b0df43c53303a33d0c6af5a) turns the sector of a file into a byte offset with
+ * a helper (shl eax,0Bh) and passes it to TStream.Seek as Int64 after cdq: an offset of 2 GB or more becomes
+ * negative, the seek fails and the file is read from wherever the stream is (the head of the archive). An IPL
+ * past 2 GB in gta3.img then gives garbage LOD indices and the editor dies in "Processing LOD hierarchy"
+ * (access violation at 0x4DF36E in the rebuilt editor). The editor reads its own models with a zero high
+ * dword; the DLL does too now: cdq; push edx -> push 0, offsets up to 4 GB. The DLL is a static import of
+ * editor.exe, so it is mapped by the time this DllMain runs, whatever editor build it is. */
+#define GI_SECTOR_TO_BYTES 0x12B88   /* RVA: shl eax,0Bh; ret                                          */
+
+static const DWORD g_gi_offset_sites[4] = {   /* RVA of cdq; push edx right after call GI_SECTOR_TO_BYTES */
+    0x12D90,   /* IMGExportFile   */
+    0x12EAF,   /* IMGExportBuffer */
+    0x13146,   /* IMGReplaceFile  */
+    0x13198,   /* IMGReplaceFile  */
+};
+
+static void patch_img_offsets(void)
+{
+    static const BYTE helper[4] = {0xC1, 0xE0, 0x0B, 0xC3};
+    static const BYTE push0[2] = {0x6A, 0x00};
+    BYTE *gi = (BYTE *)GetModuleHandleA("GTAINTERFACE.dll");
+    size_t i;
+    if (!gi || memcmp(gi + GI_SECTOR_TO_BYTES, helper, sizeof helper)) return;
+    for (i = 0; i < 4; i++) {
+        BYTE *p = gi + g_gi_offset_sites[i];
+        if (p[-5] != 0xE8 || p + *(LONG *)(p - 4) != gi + GI_SECTOR_TO_BYTES) return;
+        if (p[0] != 0x99 || p[1] != 0x52) return;
+    }
+    for (i = 0; i < 4; i++) write_mem(gi + g_gi_offset_sites[i], push0, sizeof push0);
+}
+
 static void apply_patches(void)
 {
     static const BYTE probe_new[2] = {0x75, 0x1A};        /* jne past the error + exit    */
@@ -1216,6 +1250,7 @@ static void apply_patches(void)
     DWORD ed = (DWORD)&g_editor_dir;
     size_t i;
 
+    patch_img_offsets();                                  /* GTAINTERFACE.dll, any editor build */
     if (!editor_matches()) return;
     stub = build_stub();
     after = build_after_ipls_stub();
