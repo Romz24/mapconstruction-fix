@@ -42,8 +42,9 @@
  *     which made some models invisible.
  * 17. Textures with alpha are blended whether or not the material names a mask; without a mask it depended on
  *     the models drawn before.
- * 18. The timer that unloads unused textures no longer frees one that is being loaded (a random access violation,
- *     for example on "Add" in the Objects tab).
+ * 18. The searches the editor repeated for every object it draws (selection, model, IDE definition) are fast,
+ *     unloaded models and textures are reused, models stream in after every frame, and a texture that is being
+ *     loaded can no longer be freed by the timer (a random access violation, for example on "Add").
  *
  * If the bytes at any patch site differ from the expected ones (another editor build), nothing is patched.
  * Fix 14 checks the bytes of GTAINTERFACE.dll on its own and works with any editor build.
@@ -1189,51 +1190,385 @@ static void patch_mask_alpha(void)
     if (!memcmp(VA(MASK_NAME_JE), orig, sizeof orig)) write_mem(VA(MASK_NAME_JE), nops, sizeof nops);
 }
 
-/* ---------- timer against the streamer ----------
- * TForm1.StreamView (0x4E5A88) creates the loader of a TXD, shows its name in the status bar with
- * Application.ProcessMessages and then loads it. A 100 ms timer (ThreadedTimer3Timer) streams models in and
- * unloads the textures nothing refers to; when it ran inside that ProcessMessages it freed the new loader, and
- * the load wrote to nil. The timer now does nothing while StreamView processes messages. */
-#define FN_PROCESSMESSAGES 0x482524   /* TApplication.ProcessMessages (eax = Application)               */
-#define TIMER_CHECK        0x4EA471   /* cmp byte [eax+57h],1 (the "Add" panel is open); je <out>        */
-#define TIMER_CHECK_BACK   0x4EA477
-#define TIMER_OUT          0x4EA4D1
+/* ---------- speed of the drawing ----------
+ * Most of a frame went into searches the editor repeats for every object it draws:
+ *  - is it selected: IndexOf in a list box of the form, a window message per object;
+ *  - rendermodel (0x4DE01C) and findIDE (0x4DE1B0): all the components, all the IDE definitions.
+ * Unloaded models and textures stayed in the component list, so the searches got longer the longer the editor
+ * ran, and one texture of every unloaded TXD stayed in video memory. Now the selection is read once a frame,
+ * the other two look in tables, and StreamView (0x4E5A88) reuses the unloaded components.
+ *
+ * StreamView ran from a 100 ms timer only, at most "streaming limit" models at a time. Now it also runs after
+ * every frame, for 10 ms at most; what it did not get to is asked for again by the next frame. It no longer
+ * processes messages to show the file name: the timer could run right there and free the texture loader just
+ * created, which nothing refers to yet (access violation on "Add" in the Objects tab). */
+#define FN_RENDERMODEL     0x4DE01C   /* rendermodel(ID): index of the component or -1                   */
+#define FN_FINDIDE         0x4DE1B0   /* findIDE(ID, wantindex): ^definition or nil                      */
+#define FN_FINDIDE_BACK    0x4DE1B6
+#define FN_STREAMVIEW      0x4E5A88   /* TForm1.StreamView                                               */
+#define FN_COMPONENTCREATE 0x424940   /* TComponent.Create(AOwner)                                       */
+#define FN_SWAPBUFFERS     0x406BA4   /* import thunk                                                    */
+#define FN_PROCESSMESSAGES 0x482524   /* TApplication.ProcessMessages (eax = Application)                */
+#define FN_LSTRCLR         0x404208   /* System.@LStrClr(var s)                                          */
+#define FN_DYNHIGH         0x40533C   /* System.@DynArrayHigh, @DynArrayLength                           */
+#define FN_DYNLENGTH       0x405334
+#define EDITOR_FORM        0x501B80   /* the main form                                                   */
+#define COMPONENTS         0x501B84   /* GtaObject: +10h TList of the components (+4 items, +8 count)    */
+#define CLASS_DFF          0x4DC868   /* class references of the model and the texture components        */
+#define CLASS_TXD          0x4DC7AC
+#define FRAME_NUMBER       0x4FF22C
+#define CALL_CREATE_DFF    0x4E5B79   /* in StreamView                                                   */
+#define CALL_CREATE_TXD    0x4E5DAD
+#define CALL_SWAP          0x4DF997   /* in Idle                                                         */
+#define CALL_TXD_HIGH      0x4F5A60   /* in TTxdLoader.unload: count for glDeleteTextures                */
+#define STREAM_NEXT        0x4E5EDE   /* dec [ebp-8]; cmp [ebp-8],-1; jne <next model>                   */
+#define SELECTED_CHECK     0x4E159B   /* Format('%d %d') and IndexOf                                     */
+#define LOOP_CHECK         0x4E3796   /* mov eax,[ebp-48h]; cmp [eax+8],-1; je                           */
+#define DRAW_CHECK         0x4E12A9   /* mov eax,[ebp-18h]; cmp [eax+8],-1; je                           */
+#define TIMER_AFFINITY     0x4EA477   /* SetThreadAffinityMask(GetCurrentThread, 1) every 100 ms         */
+
+#define INST_LOADED  0x08   /* int: index of the model component, -1 = none                         */
+#define DFF_IDE      0x30
+#define DFF_MODEL    0x34
+#define DFF_CLEAR    0x38   /* byte: unloaded                                                       */
+#define DFF_COLLLIST 0x5C
+#define TXD_LOADER   0x34
+#define TXD_REFS     0x38
+
+#define FIELD(p, ofs) (*(int *)((BYTE *)(p) + (ofs)))
+#define MAX_ID 65536
+#define REUSED_MAX 256
 
 static const DWORD g_stream_pm_calls[2] = {0x4E5C14, 0x4E5DF4};
-static int g_streaming;
+static int   g_model_slot[MAX_ID];            /* ID -> component index + 1                            */
+static int   g_scanned;                       /* components already in g_model_slot                   */
+static int   g_reused[REUSED_MAX], g_reused_count;   /* components given a new ID since then  */
+static struct { int file, item; } g_ide_slot[MAX_ID];
+static BYTE *g_findide_orig;
+static struct { int ipl, item; } g_selected[1024];
+static int   g_selected_count;
+static DWORD g_selected_frame = 0xFFFFFFFF;
+static BOOL  g_stream_limited;
+static DWORD g_stream_start;
 
-static void patch_stream_timer(void)
+static BYTE **components(int *count)
 {
-    static const BYTE check_orig[6] = {0x80,0x78,0x57,0x01, 0x74,0x5A};
-    BYTE jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
-    BYTE *mem, *check;
-    emitter e;
-    size_t i;
-    if (memcmp(VA(TIMER_CHECK), check_orig, sizeof check_orig)) return;
-    for (i = 0; i < 2; i++)
-        if (VA(g_stream_pm_calls[i])[0] != 0xE8 ||
-            g_stream_pm_calls[i] + 5 + *(DWORD *)VA(g_stream_pm_calls[i] + 1) != FN_PROCESSMESSAGES) return;
-    mem = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!mem) return;
-    e.p = e.base = mem;
-    e_bytes(&e, "\xFF\x05", 2); e_u32(&e, (DWORD)&g_streaming);    /* inc [g_streaming]            */
-    e_rel(&e, 0xE8, FN_PROCESSMESSAGES);
-    e_bytes(&e, "\xFF\x0D", 2); e_u32(&e, (DWORD)&g_streaming);    /* dec [g_streaming]            */
-    e_bytes(&e, "\xC3", 1);                               /* ret                          */
-    check = e.p;
-    e_bytes(&e, check_orig, 4);                           /* cmp byte [eax+57h],1         */
-    *e.p++ = 0x0F; e_rel(&e, 0x84, TIMER_OUT);            /* je out                       */
-    e_bytes(&e, "\x83\x3D", 2); e_u32(&e, (DWORD)&g_streaming); *e.p++ = 0;   /* cmp [g_streaming],0 */
-    *e.p++ = 0x0F; e_rel(&e, 0x85, TIMER_OUT);            /* jne out                      */
-    e_rel(&e, 0xE9, TIMER_CHECK_BACK);
-    FlushInstructionCache(GetCurrentProcess(), mem, e.p - mem);
+    BYTE *owner = *(BYTE **)COMPONENTS, *list = owner ? *(BYTE **)(owner + 0x10) : NULL;
+    *count = list ? FIELD(list, 8) : 0;
+    return list ? *(BYTE ***)(list + 4) : NULL;
+}
 
-    for (i = 0; i < 2; i++) {
-        DWORD rel = (DWORD)mem - (g_stream_pm_calls[i] + 5);
-        write_mem(VA(g_stream_pm_calls[i] + 1), &rel, 4);
+static BOOL is_model(BYTE *c, int id)
+{
+    return c && *(DWORD *)c == *(DWORD *)CLASS_DFF && FIELD(c, DFF_IDE) == id && FIELD(c, DFF_MODEL) &&
+           !c[DFF_CLEAR];
+}
+
+static int __cdecl find_model(int id)
+{
+    int count, i;
+    BYTE **list = components(&count);
+    if (g_scanned > count) g_scanned = 0;
+    for (; g_scanned < count; g_scanned++) {
+        BYTE *c = list[g_scanned];
+        if (c && *(DWORD *)c == *(DWORD *)CLASS_DFF && (DWORD)FIELD(c, DFF_IDE) < MAX_ID)
+            g_model_slot[FIELD(c, DFF_IDE)] = g_scanned + 1;
     }
-    *(DWORD *)(jmp + 1) = (DWORD)check - (TIMER_CHECK + 5);
-    write_mem(VA(TIMER_CHECK), jmp, sizeof jmp);
+    while (g_reused_count) {
+        i = g_reused[--g_reused_count];
+        if (i < count && (DWORD)FIELD(list[i], DFF_IDE) < MAX_ID) g_model_slot[FIELD(list[i], DFF_IDE)] = i + 1;
+    }
+    if ((DWORD)id >= MAX_ID) return -1;
+    i = g_model_slot[id] - 1;
+    return i >= 0 && i < count && is_model(list[i], id) ? i : -1;
+}
+
+/* A component can hold another model by now: such an index would never be looked up again */
+static void __cdecl check_instance(BYTE *inst)
+{
+    int count, i = FIELD(inst, INST_LOADED);
+    BYTE **list;
+    if (i == -1) return;
+    list = components(&count);
+    if (i < 0 || i >= count || !is_model(list[i], *(int *)(inst + INST_MODEL))) FIELD(inst, INST_LOADED) = -1;
+}
+
+static BYTE *__cdecl find_ide(int id)
+{
+    BYTE **files = *(BYTE ***)(*(BYTE **)MAP_PTR + 0x38);
+    int f, i, count = dyn_len(files);
+    BOOL small_id = (DWORD)id < MAX_ID;
+    if (small_id) {
+        f = g_ide_slot[id].file;
+        i = g_ide_slot[id].item;
+        if (f < count) {
+            BYTE **items = *(BYTE ***)(files[f] + 4);
+            if (i < dyn_len(items) && FIELD(items[i], 4) == id) return (BYTE *)&items[i];
+        }
+    }
+    for (f = 0; f < count; f++) {
+        BYTE **items = *(BYTE ***)(files[f] + 4);
+        int n = dyn_len(items);
+        for (i = 0; i < n; i++)
+            if (FIELD(items[i], 4) == id) {
+                if (small_id) { g_ide_slot[id].file = f; g_ide_slot[id].item = i; }
+                return (BYTE *)&items[i];
+            }
+    }
+    return NULL;
+}
+
+/* An unloaded component, made look like a new one, or NULL */
+static BYTE *__cdecl reuse_component(DWORD cls)
+{
+    int count, i;
+    BYTE **list = components(&count);
+    BOOL dff = cls == *(DWORD *)CLASS_DFF;
+    for (i = 0; i < count; i++) {
+        BYTE *c = list[i];
+        if (!c || *(DWORD *)c != cls) continue;
+        if (dff) {
+            if (FIELD(c, DFF_MODEL) || !c[DFF_CLEAR]) continue;
+            memset(c + DFF_IDE, 0, DFF_COLLLIST + 4 - DFF_IDE);
+            if (g_reused_count < REUSED_MAX) g_reused[g_reused_count++] = i;   /* its new ID is read later */
+            else g_scanned = 0;
+        }
+        else {
+            if (FIELD(c, TXD_LOADER) || FIELD(c, TXD_REFS) > 0) continue;
+            FIELD(c, TXD_REFS) = 0;
+        }
+        return c;
+    }
+    return NULL;
+}
+
+/* TStrings of the selection list box: vmt+14h GetCount, vmt+0Ch Get(Index; var s) */
+static void read_selection(void)
+{
+    BYTE *box = *(BYTE **)(*(BYTE **)EDITOR_FORM + 0x6EC), *items = *(BYTE **)(box + 0x218);
+    int i, n;
+    __asm {
+        mov eax, items
+        mov edx, [eax]
+        call dword ptr [edx + 14h]
+        mov n, eax
+    }
+    if (n > (int)(sizeof g_selected / sizeof g_selected[0])) n = sizeof g_selected / sizeof g_selected[0];
+    for (i = 0; i < n; i++) {
+        char *s = NULL, *end;
+        __asm {
+            push ebx
+            mov eax, items
+            mov edx, i
+            lea ecx, s
+            mov ebx, [eax]
+            call dword ptr [ebx + 0Ch]
+            pop ebx
+        }
+        g_selected[i].ipl = s ? strtol(s, &end, 10) : -1;
+        g_selected[i].item = s ? strtol(end, NULL, 10) : -1;
+        __asm {
+            lea eax, s
+            mov edx, FN_LSTRCLR
+            call edx
+        }
+    }
+    g_selected_count = n;
+}
+
+static BOOL __cdecl is_selected(int ipl, int item)
+{
+    int i;
+    if (g_selected_frame != *(DWORD *)FRAME_NUMBER) {
+        g_selected_frame = *(DWORD *)FRAME_NUMBER;
+        read_selection();
+    }
+    for (i = 0; i < g_selected_count; i++)
+        if (g_selected[i].item == item && g_selected[i].ipl == ipl) return TRUE;
+    return FALSE;
+}
+
+static BOOL __cdecl stream_time_is_up(void)
+{
+    return g_stream_limited && GetTickCount() - g_stream_start >= 10;
+}
+
+static BOOL WINAPI frame_end(HDC dc)
+{
+    BOOL r = ((BOOL (WINAPI *)(HDC))FN_SWAPBUFFERS)(dc);
+    void *form = *(void **)EDITOR_FORM;
+    g_stream_limited = TRUE;
+    g_stream_start = GetTickCount();
+    __asm {
+        mov eax, form
+        mov edx, FN_STREAMVIEW
+        call edx
+    }
+    g_stream_limited = FALSE;
+    return r;
+}
+
+/* Delphi passes the first arguments in eax, edx, ecx */
+static __declspec(naked) void hook_rendermodel(void)
+{
+    __asm {
+        push eax
+        call find_model
+        pop ecx
+        ret
+    }
+}
+
+static __declspec(naked) void hook_findide(void)
+{
+    __asm {
+        test dl, dl
+        jne original                 /* wantindex: it also looks the files up in the archives */
+        push eax
+        call find_ide
+        pop ecx
+        ret
+    original:
+        jmp dword ptr [g_findide_orig]
+    }
+}
+
+static __declspec(naked) void hook_create(void)
+{
+    __asm {
+        push ecx
+        push edx
+        push eax
+        call reuse_component
+        test eax, eax
+        jne reused
+        pop eax
+        pop edx
+        pop ecx
+        push FN_COMPONENTCREATE
+        ret
+    reused:
+        add esp, 12
+        ret
+    }
+}
+
+static __declspec(naked) void hook_selected(void)
+{
+    __asm {
+        push dword ptr [ebp - 8]
+        push dword ptr [ebp - 4]
+        call is_selected
+        add esp, 8
+        test eax, eax
+        mov eax, 4E162Bh             /* selected                                              */
+        jne done
+        mov eax, 4E15F7h             /* goes on to compare with the last clicked object       */
+    done:
+        jmp eax
+    }
+}
+
+static __declspec(naked) void hook_loop_check(void)
+{
+    __asm {
+        push dword ptr [ebp - 48h]
+        call check_instance
+        pop eax
+        cmp dword ptr [eax + INST_LOADED], -1
+        mov eax, 4E3807h
+        je done
+        mov eax, 4E379Fh
+    done:
+        jmp eax
+    }
+}
+
+static __declspec(naked) void hook_draw_check(void)
+{
+    __asm {
+        push dword ptr [ebp - 18h]
+        call check_instance
+        pop eax
+        cmp dword ptr [eax + INST_LOADED], -1
+        mov eax, 4E1AA7h
+        je done
+        mov eax, 4E12B6h
+    done:
+        jmp eax
+    }
+}
+
+static __declspec(naked) void hook_stream_next(void)
+{
+    __asm {
+        call stream_time_is_up
+        test eax, eax
+        jne stop
+        dec dword ptr [ebp - 8]
+        cmp dword ptr [ebp - 8], -1
+        je stop
+        mov eax, 4E5AEDh
+        jmp eax
+    stop:
+        mov eax, 4E5EEBh
+        jmp eax
+    }
+}
+
+static BOOL calls(DWORD at, DWORD fn) { return *VA(at) == 0xE8 && at + 5 + *(DWORD *)VA(at + 1) == fn; }
+
+static void redirect(DWORD at, BYTE op, const void *fn)   /* call or jmp rel32 */
+{
+    BYTE b[5];
+    b[0] = op;
+    *(DWORD *)(b + 1) = (DWORD)fn - (at + 5);
+    write_mem(VA(at), b, sizeof b);
+}
+
+static void patch_speed(void)
+{
+    static const BYTE rendermodel_orig[8] = {0x55, 0x8B,0xEC, 0x83,0xC4,0xEC, 0x89,0x45};
+    static const BYTE findide_orig[8]     = {0x55, 0x8B,0xEC, 0x83,0xC4,0xC8, 0x33,0xC9};
+    static const BYTE loop_orig[9]        = {0x8B,0x45,0xB8, 0x83,0x78,0x08,0xFF, 0x74,0x68};
+    static const BYTE draw_orig[13]       = {0x8B,0x45,0xE8, 0x83,0x78,0x08,0xFF, 0x0F,0x84,0xF1,0x07,0x00,0x00};
+    static const BYTE selected_orig[10]   = {0x8D,0x85,0x5C,0xFF,0xFF,0xFF, 0x50, 0x8B,0x45,0xFC};
+    static const BYTE next_orig[13]       = {0xFF,0x4D,0xF8, 0x83,0x7D,0xF8,0xFF, 0x0F,0x85,0x02,0xFC,0xFF,0xFF};
+    static const BYTE affinity_orig[13]   = {0x6A,0x01, 0xE8,0x5E,0xC2,0xF1,0xFF, 0x50, 0xE8,0x00,0xC4,0xF1,0xFF};
+    static const BYTE affinity_new[2]     = {0xEB, 0x0B};                          /* jmp past it */
+    static const BYTE nops[5]             = {0x90, 0x90, 0x90, 0x90, 0x90};
+    emitter e;
+    int i;
+    if (memcmp(VA(FN_RENDERMODEL), rendermodel_orig, sizeof rendermodel_orig) ||
+        memcmp(VA(FN_FINDIDE), findide_orig, sizeof findide_orig) ||
+        memcmp(VA(LOOP_CHECK), loop_orig, sizeof loop_orig) ||
+        memcmp(VA(DRAW_CHECK), draw_orig, sizeof draw_orig) ||
+        memcmp(VA(SELECTED_CHECK), selected_orig, sizeof selected_orig) ||
+        memcmp(VA(STREAM_NEXT), next_orig, sizeof next_orig) ||
+        memcmp(VA(TIMER_AFFINITY), affinity_orig, sizeof affinity_orig) ||
+        !calls(CALL_CREATE_DFF, FN_COMPONENTCREATE) || !calls(CALL_CREATE_TXD, FN_COMPONENTCREATE) ||
+        !calls(CALL_SWAP, FN_SWAPBUFFERS) || !calls(CALL_TXD_HIGH, FN_DYNHIGH) ||
+        !calls(g_stream_pm_calls[0], FN_PROCESSMESSAGES) || !calls(g_stream_pm_calls[1], FN_PROCESSMESSAGES)) return;
+
+    g_findide_orig = (BYTE *)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!g_findide_orig) return;
+    e.p = e.base = g_findide_orig;
+    e_bytes(&e, findide_orig, 6);
+    e_rel(&e, 0xE9, FN_FINDIDE_BACK);
+    FlushInstructionCache(GetCurrentProcess(), g_findide_orig, 16);
+
+    redirect(FN_RENDERMODEL, 0xE9, (void *)hook_rendermodel);
+    redirect(FN_FINDIDE, 0xE9, (void *)hook_findide);
+    redirect(LOOP_CHECK, 0xE9, (void *)hook_loop_check);
+    redirect(DRAW_CHECK, 0xE9, (void *)hook_draw_check);
+    redirect(SELECTED_CHECK, 0xE9, (void *)hook_selected);
+    redirect(STREAM_NEXT, 0xE9, (void *)hook_stream_next);
+    redirect(CALL_CREATE_DFF, 0xE8, (void *)hook_create);
+    redirect(CALL_CREATE_TXD, 0xE8, (void *)hook_create);
+    redirect(CALL_SWAP, 0xE8, (void *)frame_end);
+    redirect(CALL_TXD_HIGH, 0xE8, (void *)FN_DYNLENGTH);
+    for (i = 0; i < 2; i++) write_mem(VA(g_stream_pm_calls[i]), nops, sizeof nops);
+    write_mem(VA(TIMER_AFFINITY), affinity_new, sizeof affinity_new);
 }
 
 /* ---------- which archive a DFF/TXD name comes from ----------
@@ -1516,7 +1851,7 @@ static void apply_patches(void)
     patch_txd_count();
     patch_txd_dxt5();
     patch_mask_alpha();
-    patch_stream_timer();
+    patch_speed();
     patch_archive_order();
     start_backup();
 }
