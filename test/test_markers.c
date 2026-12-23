@@ -2,8 +2,8 @@
  * Offline test for the effect-marker hook: loads the real GTAINTERFACE.dll, opens IMG archives and runs
  * every DFF through hook_IMGExportBuffer exactly like the editor does.
  * Checks: effect-only models become the marker; every other file comes back byte-identical, except that
- * the matrices in its frame list are identity (as the game loads objs/tobj models). Models whose frames
- * were not identity are listed.
+ * the matrices in its frame list are identity (as the game loads objs/tobj models) and the alpha of the vertex
+ * colours of a lit geometry is that of its material. Models whose frames were not identity are listed.
  *
  * Usage: test_markers.exe <folder with GTAINTERFACE.dll> <img> [<img> ...]
  */
@@ -35,7 +35,7 @@ int main(int argc, char **argv)
     exportbuf = (IMGExportBuffer_t)GetProcAddress(gi, "IMGExportBuffer");
 
     for (a = 2; a < argc; a++) {
-        int i, n, dffs = 0, markers = 0, same = 0, frames = 0;
+        int i, n, dffs = 0, markers = 0, same = 0, frames = 0, alphas = 0;
         load(argv[a]);
         n = count();
         for (i = 0; i < n; i++) {
@@ -50,6 +50,7 @@ int main(int argc, char **argv)
             hook_IMGExportBuffer(i, hooked);
             dffs++;
             if (!memcmp(hooked, orig, size)) same++;
+            else if (lit_alpha(orig, 0, size), !memcmp(hooked, orig, size)) alphas++;
             else if (reset_frames(orig, size), !memcmp(hooked, orig, size)) {
                 frames++;
                 printf("  frames  %s\n", name);
@@ -60,8 +61,9 @@ int main(int argc, char **argv)
             } else { printf("  CHANGED %s but not a marker!\n", name); failures++; }
             free(orig); free(hooked);
         }
-        printf("%s: %d dff, %d markers, %d frames reset, %d unchanged\n", argv[a], dffs, markers, frames, same);
-        if (markers + frames + same != dffs) failures++;
+        printf("%s: %d dff, %d markers, %d frames reset, %d with only the alpha changed, %d unchanged\n",
+               argv[a], dffs, markers, frames, alphas, same);
+        if (markers + frames + alphas + same != dffs) failures++;
     }
     printf(failures ? "FAILED\n" : "OK\n");
     return failures ? 1 : 0;

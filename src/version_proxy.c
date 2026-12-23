@@ -37,6 +37,11 @@
  * 12. No "contains unusual number of textures" box for a TXD with 201..255 textures.
  * 13. A DFF/TXD name two archives have comes from the one SA-MP lists first (gta3.img before gta_int.img).
  * 14. GTAINTERFACE.dll reads files that lie past 2 GB of an IMG (up to 4 GB), instead of the archive's head.
+ * 15. DXT5 textures (and DXT2/DXT4) are loaded; they were left empty, their models white.
+ * 16. A lit model is blended by the alpha of its materials, as in the game, not by that of its vertex colours,
+ *     which made some models invisible.
+ * 17. Textures with alpha are blended whether or not the material names a mask; without a mask it depended on
+ *     the models drawn before.
  *
  * If the bytes at any patch site differ from the expected ones (another editor build), nothing is patched.
  * Fix 14 checks the bytes of GTAINTERFACE.dll on its own and works with any editor build.
@@ -465,6 +470,79 @@ static void reset_frames(BYTE *b, DWORD size)
     }
 }
 
+/* ---------- alpha of lit models, as the game draws it ----------
+ * The game lights a geometry with rpGEOMETRYLIGHT, and D3D9 then takes the alpha of a vertex from the
+ * material (RwD3D9SetSurfaceProperties), not from the vertex colours. The editor blends by the vertex colours,
+ * so a model whose colours have alpha 0 is invisible in it. Every lit geometry the editor reads from an IMG gets
+ * the alpha the game draws with, in its day and night colours. */
+
+/* [pos, end): the children of one Geometry chunk */
+static void lit_alpha_geometry(BYTE *b, DWORD pos, DWORD end)
+{
+    DWORD day = 0, night = 0, faces = 0, mats = 0, mats_end = 0, flags = 0, nt = 0, nv = 0, nm = 0, i, k;
+    BYTE *alpha, *mat_alpha;
+
+    while (pos + 12 <= end) {
+        DWORD type = rd32(b + pos), size = rd32(b + pos + 4), p = pos + 12;
+        if (size > end - p) return;
+        if (type == 0x01 && !day) {
+            if (size < 16) return;
+            flags = rd32(b + p); nt = rd32(b + p + 4); nv = rd32(b + p + 8);
+            if ((flags & 0x01000028) != 0x28) return;           /* lit, with vertex colours, not native data */
+            if (!nv || nv > 0x10000 || nt > 0x100000) return;
+            day = p + 16;
+            if (rd32(b + pos + 8) < 0x10000) day += 12;         /* before RW 3.4: ambient, diffuse, specular */
+            faces = day + 4 * nv + 8 * nv * ((flags >> 16) & 0xFF);
+            if (faces + 8 * nt > p + size) return;
+        } else if (type == 0x08) {
+            mats = p; mats_end = p + size;
+        } else if (type == 0x03) {
+            DWORD q = p, qend = p + size;
+            while (q + 12 <= qend && rd32(b + q + 4) <= qend - q - 12) {
+                if (rd32(b + q) == 0x253F2F9 && rd32(b + q + 4) >= 4 + 4 * nv && rd32(b + q + 12))
+                    night = q + 16;                             /* night colours: a flag, then the colours */
+                q += 12 + rd32(b + q + 4);
+            }
+        }
+        pos = p + size;
+    }
+    if (!day) return;
+
+    alpha = (BYTE *)calloc(nv + 0x10000, 1);                    /* by vertex, then by material */
+    if (!alpha) return;
+    mat_alpha = alpha + nv;
+    if (flags & 0x40)                                           /* rpGEOMETRYMODULATEMATERIALCOLOR */
+        while (mats + 12 <= mats_end && rd32(b + mats + 4) <= mats_end - mats - 12) {
+            if (rd32(b + mats) == 0x07 && rd32(b + mats + 4) >= 20 && nm < 0x10000)
+                mat_alpha[nm++] = b[mats + 24 + 7];             /* Struct: flags, colour RGBA */
+            mats += 12 + rd32(b + mats + 4);
+        }
+    for (i = 0; i < nt; i++) {                                  /* a shared vertex takes the most opaque material */
+        WORD f[4];                                              /* vertex 2, vertex 1, material, vertex 3 */
+        BYTE a;
+        memcpy(f, b + faces + i * 8, sizeof f);
+        a = f[2] < nm ? mat_alpha[f[2]] : 255;
+        for (k = 0; k < 4; k++)
+            if (k != 2 && f[k] < nv && alpha[f[k]] < a) alpha[f[k]] = a;
+    }
+    for (i = 0; i < nv; i++) {
+        b[day + i * 4 + 3] = alpha[i];
+        if (night) b[night + i * 4 + 3] = alpha[i];
+    }
+    free(alpha);
+}
+
+static void lit_alpha(BYTE *b, DWORD pos, DWORD end)
+{
+    while (pos + 12 <= end) {
+        DWORD type = rd32(b + pos), size = rd32(b + pos + 4), p = pos + 12;
+        if (size > end - p) return;
+        if (type == 0x10 || type == 0x1A) lit_alpha(b, p, p + size);   /* Clump, Geometry List */
+        else if (type == 0x0F) lit_alpha_geometry(b, p, p + size);
+        pos = p + size;
+    }
+}
+
 static void WINAPI hook_IMGExportBuffer(int index, void *buf)
 {
     BYTE rec[32];
@@ -484,7 +562,7 @@ static void WINAPI hook_IMGExportBuffer(int index, void *buf)
 
     g_img_getfile(rec, index);
     size = rd32(rec + 4) * 2048;                               /* the editor allocates exactly this much */
-    if (size < MARKER_DFF_SIZE || size > 0x100000) return;
+    if (size < MARKER_DFF_SIZE) return;
     if (rd32((BYTE *)buf) != 0x10) return;                      /* not a clump */
 
     memset(&s, 0, sizeof s);
@@ -493,8 +571,11 @@ static void WINAPI hook_IMGExportBuffer(int index, void *buf)
         write_marker((BYTE *)buf, fx_colour(s.fx));
         fx_note_model((const char *)rec + 8, s.fx, s.fx_pos);   /* its particles are drawn by fx.cpp */
     }
-    else if (g_frames_patched && !keeps_frames((const char *)rec + 8))
-        reset_frames((BYTE *)buf, size);
+    else {
+        if (g_frames_patched && !keeps_frames((const char *)rec + 8))
+            reset_frames((BYTE *)buf, size);
+        lit_alpha((BYTE *)buf, 0, size);
+    }
 }
 
 /* ---------- the world as SA-MP has it ---------- */
@@ -1058,6 +1139,54 @@ static void patch_txd_count(void)
     if (!memcmp(VA(TXD_COUNT_CMP), orig, sizeof orig)) write_mem(VA(TXD_COUNT_CMP + 3), &limit, 1);
 }
 
+/* ---------- DXT5 textures ----------
+ * The TXD loader knows DXT1 and DXT3 only: for any other DXTn it shows a box with the format and leaves the
+ * texture without an image, so the model is drawn white. DXT5 has its own OpenGL format; DXT2 and DXT4 are
+ * DXT3 and DXT5 with premultiplied colours, their blocks are the same. */
+#define TXD_DXT_CASE    0x4F572F   /* al = digit - '1', not 0: sub al,2; je <DXT3>                       */
+#define TXD_DXT3_FORMAT 0x4F57E4   /* push 83F2h (GL_COMPRESSED_RGBA_S3TC_DXT3_EXT)                      */
+#define TXD_DXT3_BACK   0x4F57E9
+
+static void patch_txd_dxt5(void)
+{
+    static const BYTE case_orig[8] = {0x2C,0x02, 0x0F,0x84,0x90,0x00,0x00,0x00};
+    static const BYTE case_new[8]  = {0x2C,0x05, 0x0F,0x82,0x90,0x00,0x00,0x00};   /* sub al,5; jb: '2'..'5' */
+    static const BYTE push_orig[5] = {0x68, 0xF2,0x83,0x00,0x00};
+    BYTE jmp[5] = {0xE9};
+    BYTE *mem;
+    emitter e;
+    if (memcmp(VA(TXD_DXT_CASE), case_orig, sizeof case_orig) ||
+        memcmp(VA(TXD_DXT3_FORMAT), push_orig, sizeof push_orig)) return;
+    mem = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!mem) return;
+    e.p = e.base = mem;
+    e_bytes(&e, "\x80\x7D\xBB\x34", 4);                   /* cmp byte [ebp-45h],'4'       */
+    e_bytes(&e, "\xB8\xF2\x83\x00\x00", 5);               /* mov eax,83F2h   (DXT3)       */
+    e_bytes(&e, "\x72\x01", 2);                           /* jb +1                        */
+    e_bytes(&e, "\x40", 1);                               /* inc eax         (DXT5: 83F3h) */
+    e_bytes(&e, "\x50", 1);                               /* push eax                     */
+    e_rel(&e, 0xE9, TXD_DXT3_BACK);
+    FlushInstructionCache(GetCurrentProcess(), mem, e.p - mem);
+
+    *(DWORD *)(jmp + 1) = (DWORD)mem - (TXD_DXT3_FORMAT + 5);
+    write_mem(VA(TXD_DXT3_FORMAT), jmp, sizeof jmp);
+    write_mem(VA(TXD_DXT_CASE), case_new, sizeof case_new);
+}
+
+/* ---------- alpha of textures without a mask name ----------
+ * TDffLoader.glDrawRecurse sets up blending and the alpha test only for a material that names a mask texture.
+ * Many textures have alpha without one. Blending is on for the whole scene, but its function is whatever a
+ * model with a mask left, so leaves were drawn as solid quads until one was drawn. Now every textured
+ * material sets both. */
+#define MASK_NAME_JE 0x4F876D   /* je <past the alpha setup> when the mask name is empty                 */
+
+static void patch_mask_alpha(void)
+{
+    static const BYTE orig[7] = {0x74,0x3F, 0x68,0xE2,0x0B,0x00,0x00};   /* je; push GL_BLEND */
+    static const BYTE nops[2] = {0x90, 0x90};
+    if (!memcmp(VA(MASK_NAME_JE), orig, sizeof orig)) write_mem(VA(MASK_NAME_JE), nops, sizeof nops);
+}
+
 /* ---------- which archive a DFF/TXD name comes from ----------
  * The map (0x4FB058) keeps one name list per archive: 0 gta3.img, 1 gta_int.img, 2 SAMP.img, 3 SAMPCOL.img,
  * 4 custom.img, 5 cutscene.img. When a model is first needed, 0x4DE1B0 looks its DFF and TXD up in slots
@@ -1336,6 +1465,8 @@ static void apply_patches(void)
     patch_charset();
     patch_paste();
     patch_txd_count();
+    patch_txd_dxt5();
+    patch_mask_alpha();
     patch_archive_order();
     start_backup();
 }
