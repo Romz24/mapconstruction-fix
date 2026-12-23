@@ -42,6 +42,8 @@
  *     which made some models invisible.
  * 17. Textures with alpha are blended whether or not the material names a mask; without a mask it depended on
  *     the models drawn before.
+ * 18. The timer that unloads unused textures no longer frees one that is being loaded (a random access violation,
+ *     for example on "Add" in the Objects tab).
  *
  * If the bytes at any patch site differ from the expected ones (another editor build), nothing is patched.
  * Fix 14 checks the bytes of GTAINTERFACE.dll on its own and works with any editor build.
@@ -1187,6 +1189,53 @@ static void patch_mask_alpha(void)
     if (!memcmp(VA(MASK_NAME_JE), orig, sizeof orig)) write_mem(VA(MASK_NAME_JE), nops, sizeof nops);
 }
 
+/* ---------- timer against the streamer ----------
+ * TForm1.StreamView (0x4E5A88) creates the loader of a TXD, shows its name in the status bar with
+ * Application.ProcessMessages and then loads it. A 100 ms timer (ThreadedTimer3Timer) streams models in and
+ * unloads the textures nothing refers to; when it ran inside that ProcessMessages it freed the new loader, and
+ * the load wrote to nil. The timer now does nothing while StreamView processes messages. */
+#define FN_PROCESSMESSAGES 0x482524   /* TApplication.ProcessMessages (eax = Application)               */
+#define TIMER_CHECK        0x4EA471   /* cmp byte [eax+57h],1 (the "Add" panel is open); je <out>        */
+#define TIMER_CHECK_BACK   0x4EA477
+#define TIMER_OUT          0x4EA4D1
+
+static const DWORD g_stream_pm_calls[2] = {0x4E5C14, 0x4E5DF4};
+static int g_streaming;
+
+static void patch_stream_timer(void)
+{
+    static const BYTE check_orig[6] = {0x80,0x78,0x57,0x01, 0x74,0x5A};
+    BYTE jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
+    BYTE *mem, *check;
+    emitter e;
+    size_t i;
+    if (memcmp(VA(TIMER_CHECK), check_orig, sizeof check_orig)) return;
+    for (i = 0; i < 2; i++)
+        if (VA(g_stream_pm_calls[i])[0] != 0xE8 ||
+            g_stream_pm_calls[i] + 5 + *(DWORD *)VA(g_stream_pm_calls[i] + 1) != FN_PROCESSMESSAGES) return;
+    mem = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!mem) return;
+    e.p = e.base = mem;
+    e_bytes(&e, "\xFF\x05", 2); e_u32(&e, (DWORD)&g_streaming);    /* inc [g_streaming]            */
+    e_rel(&e, 0xE8, FN_PROCESSMESSAGES);
+    e_bytes(&e, "\xFF\x0D", 2); e_u32(&e, (DWORD)&g_streaming);    /* dec [g_streaming]            */
+    e_bytes(&e, "\xC3", 1);                               /* ret                          */
+    check = e.p;
+    e_bytes(&e, check_orig, 4);                           /* cmp byte [eax+57h],1         */
+    *e.p++ = 0x0F; e_rel(&e, 0x84, TIMER_OUT);            /* je out                       */
+    e_bytes(&e, "\x83\x3D", 2); e_u32(&e, (DWORD)&g_streaming); *e.p++ = 0;   /* cmp [g_streaming],0 */
+    *e.p++ = 0x0F; e_rel(&e, 0x85, TIMER_OUT);            /* jne out                      */
+    e_rel(&e, 0xE9, TIMER_CHECK_BACK);
+    FlushInstructionCache(GetCurrentProcess(), mem, e.p - mem);
+
+    for (i = 0; i < 2; i++) {
+        DWORD rel = (DWORD)mem - (g_stream_pm_calls[i] + 5);
+        write_mem(VA(g_stream_pm_calls[i] + 1), &rel, 4);
+    }
+    *(DWORD *)(jmp + 1) = (DWORD)check - (TIMER_CHECK + 5);
+    write_mem(VA(TIMER_CHECK), jmp, sizeof jmp);
+}
+
 /* ---------- which archive a DFF/TXD name comes from ----------
  * The map (0x4FB058) keeps one name list per archive: 0 gta3.img, 1 gta_int.img, 2 SAMP.img, 3 SAMPCOL.img,
  * 4 custom.img, 5 cutscene.img. When a model is first needed, 0x4DE1B0 looks its DFF and TXD up in slots
@@ -1467,6 +1516,7 @@ static void apply_patches(void)
     patch_txd_count();
     patch_txd_dxt5();
     patch_mask_alpha();
+    patch_stream_timer();
     patch_archive_order();
     start_backup();
 }
