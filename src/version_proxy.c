@@ -1571,6 +1571,186 @@ static void patch_speed(void)
     write_mem(VA(TIMER_AFFINITY), affinity_new, sizeof affinity_new);
 }
 
+/* ---------- order of the transparent objects ----------
+ * With "Corect Alpha mode" on, glDraw draws the objects with alpha (IDE flags DRAW_LAST, ADDITIVE and no
+ * backface culling) in a second pass, but it had one per IPL and followed the map order in it. A tree of the
+ * first IPL was drawn before the ground and the buildings of the next ones and hid them: water and sky showed
+ * between its leaves. The pass also ignored the LOD choice, so a LOD with DRAW_LAST was drawn all the time,
+ * over the model it stands for. Now the first pass notes the objects it leaves for later (drawthisobject,
+ * 0x4E11E8), and they are drawn once after all the IPLs, the farthest first, as in the game. Models that only
+ * have backface culling disabled go before the rest: the ground and buildings can be among them. Models with
+ * NO_ZBUFFER_WRITE (neon signs) are drawn without writing the depth, or they hide what comes after them.
+ * The old loop only asks for the models which are not loaded yet. */
+#define FN_DRAWOBJECT    0x4E11E8   /* drawthisobject(ipl, item, var distance, night, order), nested in glDraw */
+#define ALPHA_SKIP       0x4E13CC   /* cmp [ebp+8],0; je 4E1B97: alpha object in the first pass          */
+#define ALPHA_LOOP       0x4E3C74   /* mov eax,[ebp-4Ch]; cmp byte [eax+54h],1; jne 4E3CE5               */
+#define ALPHA_END        0x4E3CFD   /* after the loop over the IPLs: mov eax,[ebp-4]; call 4EDFB8        */
+#define NIGHT_COLORS     0x4FF2A8
+#define CAMERA_POS       0x578EF8
+#define DFF_FLAGS        0x44       /* IDE flags in the model component                                      */
+#define IDE_LAST         0x0C       /* DRAW_LAST, ADDITIVE                                                   */
+#define IDE_NO_ZWRITE    0x40
+
+typedef struct { float dist; int flags, order, ipl, item; } alpha_object;
+static alpha_object *g_alpha;
+static int   g_alpha_count, g_alpha_size;
+static DWORD g_alpha_frame;
+
+static void __cdecl add_alpha(int ipl, int item)
+{
+    const float *cam = (const float *)CAMERA_POS, *p;
+    BYTE *inst, **list;
+    int count;
+    alpha_object *a;
+    if (g_alpha_frame != *(DWORD *)FRAME_NUMBER) {
+        g_alpha_frame = *(DWORD *)FRAME_NUMBER;
+        g_alpha_count = 0;
+    }
+    if (g_alpha_count == g_alpha_size) {
+        a = (alpha_object *)realloc(g_alpha, (g_alpha_size + 1024) * sizeof *a);
+        if (!a) return;
+        g_alpha = a;
+        g_alpha_size += 1024;
+    }
+    inst = (*(BYTE ***)((*(BYTE ***)(*(BYTE **)MAP_PTR + 0x3C))[ipl] + 8))[item];
+    p = (const float *)(inst + INST_POS);
+    list = components(&count);                    /* drawthisobject has just checked INST_LOADED */
+    a = &g_alpha[g_alpha_count];
+    a->dist = (cam[0] - p[0]) * (cam[0] - p[0]) + (cam[1] - p[1]) * (cam[1] - p[1]) +
+              (cam[2] - p[2]) * (cam[2] - p[2]);
+    a->flags = FIELD(list[FIELD(inst, INST_LOADED)], DFF_FLAGS);
+    a->order = g_alpha_count++;
+    a->ipl = ipl;
+    a->item = item;
+}
+
+/* the farthest first; equal distances keep the map order, or overlapping objects would flicker */
+static int __cdecl alpha_cmp(const void *pa, const void *pb)
+{
+    const alpha_object *a = (const alpha_object *)pa, *b = (const alpha_object *)pb;
+    if (!(a->flags & IDE_LAST) != !(b->flags & IDE_LAST)) return a->flags & IDE_LAST ? 1 : -1;
+    if (a->dist != b->dist) return a->dist > b->dist ? -1 : 1;
+    return a->order - b->order;
+}
+
+static void __cdecl draw_alpha(DWORD frame)   /* ebp of glDraw */
+{
+    static void (WINAPI *depth_mask)(BYTE);
+    int i;
+    if (g_alpha_frame != *(DWORD *)FRAME_NUMBER) return;
+    if (!depth_mask) *(FARPROC *)&depth_mask = GetProcAddress(GetModuleHandleA("opengl32.dll"), "glDepthMask");
+    qsort(g_alpha, g_alpha_count, sizeof *g_alpha, alpha_cmp);
+    for (i = 0; i < g_alpha_count; i++) {
+        int ipl = g_alpha[i].ipl, item = g_alpha[i].item;
+        DWORD night = *(BYTE *)NIGHT_COLORS, fn = FN_DRAWOBJECT;
+        float dist = g_alpha[i].dist;
+        BOOL no_zwrite = depth_mask && (g_alpha[i].flags & IDE_NO_ZWRITE);
+        if (no_zwrite) depth_mask(FALSE);
+        __asm {
+            push frame
+            push night
+            push 1
+            lea ecx, dist
+            mov edx, item
+            mov eax, ipl
+            call fn                  /* takes night and order off the stack */
+            pop ecx
+        }
+        if (no_zwrite) depth_mask(TRUE);
+    }
+    g_alpha_count = 0;
+}
+
+static __declspec(naked) void hook_alpha_skip(void)
+{
+    __asm {
+        cmp dword ptr [ebp + 8], 0
+        jne draw
+        push dword ptr [ebp - 8]
+        push dword ptr [ebp - 4]
+        call add_alpha
+        add esp, 8
+        mov eax, 4E1B97h
+        jmp eax
+    draw:
+        mov eax, 4E13E6h
+        jmp eax
+    }
+}
+
+static __declspec(naked) void hook_alpha_loop(void)
+{
+    __asm {
+        mov eax, [ebp - 4Ch]
+        cmp byte ptr [eax + 54h], 1
+        jne next
+        cmp dword ptr [eax + INST_LOADED], -1
+        jne next
+        mov eax, 4E3C7Dh
+        jmp eax
+    next:
+        mov eax, 4E3CE5h
+        jmp eax
+    }
+}
+
+static __declspec(naked) void hook_alpha_end(void)
+{
+    __asm {
+        push ebp
+        call draw_alpha
+        pop ecx
+        mov eax, [ebp - 4]
+        push 4E3D05h
+        push 4EDFB8h
+        ret
+    }
+}
+
+static void patch_alpha_order(void)
+{
+    static const BYTE skip_orig[10] = {0x83,0x7D,0x08,0x00, 0x0F,0x84,0xC1,0x07,0x00,0x00};
+    static const BYTE loop_orig[9]  = {0x8B,0x45,0xB4, 0x80,0x78,0x54,0x01, 0x75,0x68};
+    static const BYTE end_orig[8]   = {0x8B,0x45,0xFC, 0xE8,0xB3,0xA2,0x00,0x00};
+    if (memcmp(VA(ALPHA_SKIP), skip_orig, sizeof skip_orig) ||
+        memcmp(VA(ALPHA_LOOP), loop_orig, sizeof loop_orig) ||
+        memcmp(VA(ALPHA_END), end_orig, sizeof end_orig)) return;
+    redirect(ALPHA_SKIP, 0xE9, (void *)hook_alpha_skip);
+    redirect(ALPHA_LOOP, 0xE9, (void *)hook_alpha_loop);
+    redirect(ALPHA_END, 0xE9, (void *)hook_alpha_end);
+}
+
+/* ---------- flags of the timed objects ----------
+ * The IDE loader reads the draw distance and the flags of a "tobj" line nowhere, both stayed 0. Neon signs and
+ * lit windows (DRAW_LAST, NO_ZBUFFER_WRITE) were drawn with the solid objects and hid the trees and buildings
+ * behind them. The fields are where an "objs" line has them, so "tobj" goes through that branch too. */
+#define IDE_OBJS_CHECK 0x4FC2E6   /* jne 4FC318 after the comparison with 'objs'; mov eax,3              */
+
+static __declspec(naked) void hook_ide_objs(void)
+{
+    __asm {
+        je read
+        mov eax, [ebp - 18h]          /* section                                               */
+        mov edx, 4FC53Ch              /* 'tobj'                                                */
+        mov ecx, 404614h              /* System.@LStrCmp                                       */
+        call ecx
+        je read
+        mov eax, 4FC318h
+        jmp eax
+    read:
+        mov eax, 3
+        push 4FC2EDh
+        ret
+    }
+}
+
+static void patch_tobj_flags(void)
+{
+    static const BYTE orig[7] = {0x75,0x30, 0xB8,0x03,0x00,0x00,0x00};
+    if (memcmp(VA(IDE_OBJS_CHECK), orig, sizeof orig) || memcmp(VA(0x4FC53C), "tobj", 5)) return;
+    redirect(IDE_OBJS_CHECK, 0xE9, (void *)hook_ide_objs);
+}
+
 /* ---------- which archive a DFF/TXD name comes from ----------
  * The map (0x4FB058) keeps one name list per archive: 0 gta3.img, 1 gta_int.img, 2 SAMP.img, 3 SAMPCOL.img,
  * 4 custom.img, 5 cutscene.img. When a model is first needed, 0x4DE1B0 looks its DFF and TXD up in slots
@@ -1852,6 +2032,8 @@ static void apply_patches(void)
     patch_txd_dxt5();
     patch_mask_alpha();
     patch_speed();
+    patch_alpha_order();
+    patch_tobj_flags();
     patch_archive_order();
     start_backup();
 }
