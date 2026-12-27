@@ -2204,6 +2204,330 @@ static void patch_vehicles(void)
     redirect(DRAW_CALL_PREFAB, 0xE8, (void *)hook_draw_prefab);
 }
 
+/* ---------- memory ----------
+ * The memory manager of Delphi 7 reserves addresses in blocks of 1 MB and returns a block only when nothing
+ * in it is in use. An import grows the array of instances by one element per object, and the manager moved
+ * the array to a new place each time: a few imports of a map of 10 thousand objects used up the 2 GB of the
+ * process. Every import took longer than the one before, then objects were lost without a word, then nothing
+ * could be imported and models failed to load. The heap of Windows takes its place before the editor runs its
+ * first instruction, so nothing is ever allocated with the old one.
+ * (GTAINTERFACE.dll and newton.dll have managers of their own.) */
+#define MEMORY_MANAGER   0x4FD03C   /* System.MemoryManager: GetMem, FreeMem, ReallocMem */
+
+static HANDLE g_heap;
+
+static void *__cdecl heap_get(DWORD size) { return HeapAlloc(g_heap, 0, size); }
+static int __cdecl heap_free(void *p) { return HeapFree(g_heap, 0, p) ? 0 : 1; }
+
+/* A block that grows gets some room to spare: the import adds one element at a time, and the heap would copy
+   the whole array for each of them */
+static void *__cdecl heap_realloc(void *p, DWORD size)
+{
+    DWORD have = (DWORD)HeapSize(g_heap, 0, p);
+    void *q;
+    if (have != (DWORD)-1 && size <= have && size >= have / 2) return p;
+    if (have != (DWORD)-1 && size > have && size >= 4096 && size < 0x10000000) {
+        q = HeapReAlloc(g_heap, 0, p, size + size / 4);
+        if (q) return q;
+    }
+    return HeapReAlloc(g_heap, 0, p, size);
+}
+
+static __declspec(naked) void delphi_get(void)       /* eax = size */
+{
+    __asm {
+        push eax
+        call heap_get
+        pop ecx
+        ret
+    }
+}
+
+static __declspec(naked) void delphi_free(void)      /* eax = block; 0 = freed */
+{
+    __asm {
+        push eax
+        call heap_free
+        pop ecx
+        ret
+    }
+}
+
+static __declspec(naked) void delphi_realloc(void)   /* eax = block, edx = size */
+{
+    __asm {
+        push edx
+        push eax
+        call heap_realloc
+        add esp, 8
+        ret
+    }
+}
+
+static void patch_memory(void)
+{
+    static const DWORD orig[3] = {0x402130, 0x4022C0, 0x402640};
+    void *mine[3];
+    if (memcmp(VA(MEMORY_MANAGER), orig, sizeof orig)) return;
+    g_heap = HeapCreate(0, 0, 0);
+    if (!g_heap) return;
+    mine[0] = (void *)delphi_get;
+    mine[1] = (void *)delphi_free;
+    mine[2] = (void *)delphi_realloc;
+    write_mem(VA(MEMORY_MANAGER), mine, sizeof mine);
+}
+
+/* ---------- import and clearing of the map ----------
+ * btn_clearClick (0x4E7C90) only hid the added objects, so every import stayed in memory and in all the loops
+ * over the map. Now they are freed. The instances of the map keep their order (LODs are indices), and nothing
+ * else refers to the added ones: the undo list and the selection are emptied.
+ * The import (0x4EFC04) swallowed every error, and left a hidden instance without a model for each line it
+ * could not read. Now it says how many lines there were and shows the first one. */
+#define FN_IMPORT        0x4EFC04   /* reads the lines of the hidden memo; eax = form                     */
+#define IMPORT_FILE      0x4E7C68   /* its calls: btn_inpClick, brn_importpasteClick                      */
+#define IMPORT_PASTE     0x4F0551
+#define IMPORT_REMOVE    0x4EFE61   /* mov eax,[MAP_PTR] when a RemoveBuildingForPlayer has been read     */
+#define IMPORT_BAD_OBJ   0x4F03AD   /* call @DoneExcept: except of the object's fields                    */
+#define IMPORT_BAD_LINE  0x4F03C1   /* the same for the whole line                                        */
+#define CLEAR_LOOP       0x4E7CCB   /* mov eax,[MAP_PTR]: after the question and undostack.Clear          */
+#define FN_DONEEXCEPT    0x403C1C
+#define FN_TLS           0x4062D8   /* eax = the thread's variables; the first is the list of exceptions  */
+#define FN_OBJECT_FREE   0x4033D4   /* TObject.Free                                                       */
+#define FN_DYNSETLENGTH  0x4054F0   /* eax = @array, edx = type, ecx = 1, length on the stack (caller pops) */
+#define TYPE_INSTANCES   0x4F995C   /* pointer to the type of the array of instances                      */
+#define SELECTED_IPL     0x4FF290
+#define SELECTED_ITEM    0x4FF294
+
+static int  g_import_first, g_import_removed, g_import_bad, g_import_bad_line;
+static char g_import_error[512];
+
+static BYTE **last_ipl(void)      /* ^array of the instances of the last IPL, where added objects go */
+{
+    BYTE **ipls = *(BYTE ***)(*(BYTE **)MAP_PTR + 0x3C);
+    int n = dyn_len(ipls);
+    return n ? (BYTE **)(ipls[n - 1] + 8) : NULL;
+}
+
+static void set_instances(void *array, int count)
+{
+    DWORD fn = FN_DYNSETLENGTH, info = *(DWORD *)TYPE_INSTANCES;
+    __asm {
+        push count
+        mov eax, array
+        mov edx, info
+        mov ecx, 1
+        call fn
+        add esp, 4
+    }
+}
+
+static void free_object(void *object)
+{
+    DWORD fn = FN_OBJECT_FREE;
+    __asm {
+        mov eax, object
+        call fn
+    }
+}
+
+/* inside an except block: the exception being handled */
+static BYTE *current_exception(void)
+{
+    DWORD fn = FN_TLS;
+    BYTE **vars;
+    __asm {
+        call fn
+        mov vars, eax
+    }
+    return *vars ? *(BYTE **)(*vars + 8) : NULL;
+}
+
+static const char *exception_text(void)
+{
+    BYTE *e = current_exception();
+    const char *s = e ? *(const char **)(e + 4) : NULL;
+    return s ? s : "unknown error";
+}
+
+/* ebp of the import: -0Ch the number of the line, -68h its text, -3Ch the instance being filled */
+static void __cdecl import_failed(BYTE *frame, int filling)
+{
+    BYTE **array = last_ipl();
+    int n = array ? dyn_len(*array) : 0;
+    if (!g_import_bad++) {
+        const char *line = *(const char **)(frame - 0x68);
+        g_import_bad_line = *(int *)(frame - 0x0C) + 1;
+        _snprintf_s(g_import_error, sizeof g_import_error, _TRUNCATE, "line %d: %.150s\r\n%.200s",
+                    g_import_bad_line, exception_text(), line ? line : "");
+    }
+    if (n > g_import_first) {
+        BYTE *inst = ((BYTE **)*array)[n - 1];
+        if (!inst || (filling && inst == *(BYTE **)(frame - 0x3C))) {
+            if (inst) free_object(inst);
+            set_instances(array, n - 1);
+        }
+    }
+}
+
+static void __cdecl import_start(void)
+{
+    BYTE **array = last_ipl();
+    g_import_first = array ? dyn_len(*array) : 0;
+    g_import_removed = g_import_bad = 0;
+}
+
+static void __cdecl import_done(void)
+{
+    BYTE **array = last_ipl();
+    int added = (array ? dyn_len(*array) : 0) - g_import_first;
+    char msg[800];
+    if (g_import_bad)
+        _snprintf_s(msg, sizeof msg, _TRUNCATE,
+                    "Imported objects: %d. Lines that could not be read: %d, the first one is\r\n\r\n%s",
+                    added, g_import_bad, g_import_error);
+    else if (!added && !g_import_removed)
+        lstrcpyA(msg, "Nothing to import: there is no CreateObject, CreateDynamicObject, CreateVehicle, "
+                      "AddStaticVehicle or RemoveBuildingForPlayer in the text.");
+    else return;
+    MessageBoxA(GetActiveWindow(), msg, "Import", MB_OK | MB_ICONWARNING);
+}
+
+static __declspec(naked) void hook_import(void)      /* eax = form */
+{
+    __asm {
+        push eax
+        call import_start
+        pop eax
+        mov edx, FN_IMPORT
+        call edx
+        jmp import_done
+    }
+}
+
+static __declspec(naked) void hook_import_remove(void)
+{
+    __asm {
+        inc g_import_removed
+        mov eax, dword ptr ds:[578EF4h]
+        ret
+    }
+}
+
+static __declspec(naked) void hook_import_bad_obj(void)
+{
+    __asm {
+        pushad
+        push 1
+        push ebp
+        call import_failed
+        add esp, 8
+        popad
+        push FN_DONEEXCEPT           /* it takes the return address of the call off the stack */
+        ret
+    }
+}
+
+static __declspec(naked) void hook_import_bad_line(void)
+{
+    __asm {
+        pushad
+        push 0
+        push ebp
+        call import_failed
+        add esp, 8
+        popad
+        push FN_DONEEXCEPT
+        ret
+    }
+}
+
+static void __cdecl clear_map(void)
+{
+    BYTE **ipls = *(BYTE ***)(*(BYTE **)MAP_PTR + 0x3C);
+    BYTE *form = *(BYTE **)EDITOR_FORM, *items = *(BYTE **)(*(BYTE **)(form + 0x6EC) + 0x218);
+    int i, j, used, n;
+
+    *(int *)SELECTED_IPL = *(int *)SELECTED_ITEM = 0;
+    __asm {                                           /* the list of the selected: TStrings.Clear */
+        mov eax, items
+        mov edx, [eax]
+        call dword ptr [edx + 44h]
+    }
+    g_selected_count = 0;
+
+    for (i = 0; i < dyn_len(ipls); i++) {
+        BYTE **array = (BYTE **)(ipls[i] + 8), **inst = *(BYTE ***)array;
+        n = dyn_len(inst);
+        for (j = used = 0; j < n; j++) {
+            if (inst[j][INST_MADE]) { free_object(inst[j]); continue; }
+            if (inst[j][INST_GONE] == 1) inst[j][INST_GONE] = 0;
+            inst[used++] = inst[j];
+        }
+        if (used != n) set_instances(array, used);
+    }
+}
+
+static __declspec(naked) void hook_clear(void)
+{
+    __asm {
+        call clear_map
+        push 4E7D93h                 /* mov esp,ebp; pop ebp; ret */
+        ret
+    }
+}
+
+static void patch_import(void)
+{
+    static const BYTE map_orig[5] = {0xA1, 0xF4,0x8E,0x57,0x00};
+    if (memcmp(VA(CLEAR_LOOP), map_orig, sizeof map_orig) || memcmp(VA(IMPORT_REMOVE), map_orig, sizeof map_orig) ||
+        !calls(IMPORT_FILE, FN_IMPORT) || !calls(IMPORT_PASTE, FN_IMPORT) ||
+        !calls(IMPORT_BAD_OBJ, FN_DONEEXCEPT) || !calls(IMPORT_BAD_LINE, FN_DONEEXCEPT)) return;
+    redirect(CLEAR_LOOP, 0xE9, (void *)hook_clear);
+    redirect(IMPORT_FILE, 0xE8, (void *)hook_import);
+    redirect(IMPORT_PASTE, 0xE8, (void *)hook_import);
+    redirect(IMPORT_REMOVE, 0xE8, (void *)hook_import_remove);
+    redirect(IMPORT_BAD_OBJ, 0xE8, (void *)hook_import_bad_obj);
+    redirect(IMPORT_BAD_LINE, 0xE8, (void *)hook_import_bad_line);
+}
+
+/* ---------- errors of loading a model ----------
+ * Any of them was reported as "You probably tried to use the editor while game locked the files", again and
+ * again. Now it is the model and the error itself, once per session. */
+#define MODEL_ERROR      0x4E5D49   /* mov eax,<that text>; call ShowMessage                              */
+#define MODEL_ERROR_TEXT 0x4E5F44
+
+static void __cdecl model_error(BYTE *frame)     /* ebp of StreamView: -0Ch ^definition, +8 its model name */
+{
+    static BOOL shown;
+    BYTE **def = *(BYTE ***)(frame - 0x0C);
+    const char *name = def && *def ? *(const char **)(*def + 8) : NULL;
+    char msg[500];
+    if (shown) return;
+    shown = TRUE;
+    _snprintf_s(msg, sizeof msg, _TRUNCATE,
+                "Could not load %.60s.dff: %.300s\r\n\r\nThis is shown once, even if more models fail to load.",
+                name ? name : "a model", exception_text());
+    MessageBoxA(GetActiveWindow(), msg, "Map Construction", MB_OK | MB_ICONWARNING);
+}
+
+static __declspec(naked) void hook_model_error(void)
+{
+    __asm {
+        push ebp
+        call model_error
+        pop ecx
+        push 4E5D53h                 /* call @DoneExcept */
+        ret
+    }
+}
+
+static void patch_model_error(void)
+{
+    if (*VA(MODEL_ERROR) != 0xB8 || *(DWORD *)VA(MODEL_ERROR + 1) != MODEL_ERROR_TEXT ||
+        !calls(0x4E5D53, FN_DONEEXCEPT)) return;
+    redirect(MODEL_ERROR, 0xE9, (void *)hook_model_error);
+}
+
 /* ---------- which archive a DFF/TXD name comes from ----------
  * The map (0x4FB058) keeps one name list per archive: 0 gta3.img, 1 gta_int.img, 2 SAMP.img, 3 SAMPCOL.img,
  * 4 custom.img, 5 cutscene.img. When a model is first needed, 0x4DE1B0 looks its DFF and TXD up in slots
@@ -2489,6 +2813,9 @@ static void apply_patches(void)
     patch_tobj_flags();
     patch_vehicles();
     patch_archive_order();
+    patch_memory();
+    patch_import();
+    patch_model_error();
     start_backup();
 }
 
